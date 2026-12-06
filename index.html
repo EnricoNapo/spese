@@ -243,6 +243,7 @@
   <div class="sheet-in">
     <div class="sheet-hd"><h3>Nuova banca: scegli le colonne</h3><button class="x" data-close="shMap">&times;</button></div>
     <div class="f"><label for="mpNome">Nome della configurazione</label><input type="text" id="mpNome" placeholder="es. Fineco"></div>
+    <div class="f" id="mpFoglioBox" hidden><label for="mpFoglio">Foglio del file</label><select id="mpFoglio"></select></div>
     <div class="f"><label for="mpHdr">Riga dell'intestazione</label><input type="number" id="mpHdr" min="1" inputmode="numeric"></div>
     <div class="tbl" id="mpTbl"></div>
     <div class="row">
@@ -253,6 +254,11 @@
       <div class="f"><label for="mpDesc">Descrizione</label><select id="mpDesc"></select></div>
       <div class="f"><label for="mpDesc2">Altra descrizione (facoltativa)</label><select id="mpDesc2"></select></div>
     </div>
+    <div class="row">
+      <div class="f"><label for="mpDesc3">Tipo di operazione (facoltativo)</label><select id="mpDesc3"></select></div>
+      <div class="f"><label for="mpStato">Stato (facoltativo)</label><select id="mpStato"></select></div>
+    </div>
+    <div class="note" style="margin:-4px 0 10px">Il tipo viene aggiunto alla descrizione (es. «Ricarica»), così puoi farci una regola. Con la colonna dello stato, le operazioni annullate, fallite o in attesa vengono scartate.</div>
     <div class="seg" id="mpModo">
       <button class="on" data-m="unico">Importo unico</button>
       <button data-m="da">Dare + Avere</button>
@@ -455,7 +461,7 @@ const Core = (() => {
       if(m[3].length === 2) y += y > 70 ? 1900 : 2000;
       return ordine === "md" ? dataValida(y, a, b) : dataValida(y, b, a);
     }
-    m = norm(s).match(/^(\d{1,2})[\s\-\/]+([A-Z]{3,9})\.?[\s\-\/]+(\d{2}|\d{4})$/);
+    m = norm(s).match(/^(\d{1,2})[\s\-\/]+([A-Z]{3,9})\.?[\s\-\/]+(\d{2}|\d{4})(?:$|[\s,T])/);
     if(m && MESI[m[2]]){
       let y = +m[3]; if(m[3].length === 2) y += 2000;
       return dataValida(y, MESI[m[2]], +m[1]);
@@ -568,16 +574,22 @@ const Core = (() => {
   function indovinaColonne(h){
     const H = h.map(norm);
     const trova = (re, no) => H.findIndex(x => re.test(x) && !(no && no.test(x)));
-    const map = {data:-1, desc:-1, desc2:-1, imp:-1, dare:-1, avere:-1, modo:"unico"};
+    const map = {data:-1, desc:-1, desc2:-1, desc3:-1, stato:-1, imp:-1, dare:-1, avere:-1, modo:"unico"};
     map.data = trova(/^DATA( CONTABILE| OPERAZIONE| MOVIMENTO| REGISTRAZIONE)?$|^DATA OP|^DATE$|BOOKING DATE/, /VALUTA|VALUE/);
     if(map.data < 0) map.data = trova(/DATA|DATE/, /VALUTA|VALUE/);
     map.desc = trova(/DESCRIZIONE ESTESA|DESCRIZIONE COMPLETA|DESCRIZIONE OPERAZIONE|DETTAGLI/);
     if(map.desc < 0) map.desc = trova(/DESCRIZ|DESCRIPTION|ESERCENTE|MERCHANT|CONTROPARTE|OPERAZIONE|MOVIMENTO|CAUSALE|BENEFICIARIO|DETTAGLIO/, /DATA|IMPORTO/);
     const alt = trova(/CAUSALE|DESCRIZ/, /DATA|IMPORTO/);
     if(alt >= 0 && alt !== map.desc) map.desc2 = alt;
+    // es. Satispay: "Nome" (esercente o persona) e' la descrizione principale, "Descrizione" la seconda
+    const nome = trova(/^NOME$|^NAME$|^ESERCENTE$|^MERCHANT$|^CONTROPARTE$/);
+    if(nome >= 0 && nome !== map.desc){ if(map.desc >= 0 && map.desc2 < 0) map.desc2 = map.desc; map.desc = nome; }
+    const tipo = trova(/^TIPO( OPERAZIONE| MOVIMENTO)?$|^TYPE$|^KIND$/);
+    if(tipo >= 0 && tipo !== map.desc && tipo !== map.desc2) map.desc3 = tipo;
+    map.stato = trova(/^STATO$|^STATUS$|^ESITO$/);
     map.dare  = trova(/^DARE|ADDEBIT|USCIT|DEBIT/);
     map.avere = trova(/^AVERE|ACCREDIT|ENTRAT|CREDIT/);
-    map.imp   = trova(/IMPORTO|AMOUNT|^EURO?$/, /SALDO|BALANCE/);
+    map.imp   = trova(/IMPORTO|AMOUNT|^EURO?$/, /SALDO|BALANCE|DISPONIBIL/);
     if(map.dare >= 0 && map.avere >= 0) map.modo = "da";
     return map;
   }
@@ -594,6 +606,7 @@ const Core = (() => {
     s = s.replace(/\s+/g, " ").replace(/^[\s\-–,.;:]+|[\s\-–,.;:]+$/g, "").trim();
     return s || String(desc).trim();
   }
+  const RE_STATO_NO = /ANNULL|FALLIT|RIFIUT|RESPINT|STORNAT|SCADUT|ATTESA|SOSPES|CANCEL|FAIL|DECLIN|REJECT|EXPIRED|PENDING|REFUSED/;
   const RE_SALDO_RIGA = /^SALDO\b|SALDO (INIZIALE|FINALE|CONTABILE|DISPONIBILE|INIZIO|FINE)|TOTALE (MOVIMENTI|DARE|AVERE|USCITE|ENTRATE)/;
 
   /* ---- dalle righe ai movimenti, secondo una configurazione ---- */
@@ -604,10 +617,14 @@ const Core = (() => {
       if(!r || r.every(vuota)) continue;
       const data = parseData(r[cfg.data], cfg.ordine);
       let desc = String(r[cfg.desc] == null ? "" : r[cfg.desc]).trim();
-      if(cfg.desc2 >= 0 && !vuota(r[cfg.desc2])){
-        const d2 = String(r[cfg.desc2]).trim();
-        if(norm(d2) !== norm(desc)) desc = desc ? desc + " " + d2 : d2;
+      for(const k of ["desc2","desc3"]){
+        if(cfg[k] >= 0 && !vuota(r[cfg[k]])){
+          const d2 = String(r[cfg[k]]).trim();
+          if(!norm(desc).includes(norm(d2))) desc = desc ? desc + " " + d2 : d2;
+        }
       }
+      // operazioni annullate, fallite o in attesa: non sono spese
+      if(cfg.stato >= 0 && RE_STATO_NO.test(norm(r[cfg.stato]))){ scartate++; continue; }
       let imp = null;
       if(cfg.modo === "da"){
         const d = parseImporto(r[cfg.dare]), a = parseImporto(r[cfg.avere]);
@@ -1197,31 +1214,50 @@ async function leggiFile(f){
   if(/\.(xlsx|xls|xlsm|ods)$/.test(nome)){
     if(typeof XLSX === "undefined") throw new Error("lettore Excel non disponibile");
     const wb = XLSX.read(buf, {type:"array", cellDates:true});
-    // il foglio con piu' righe piene
-    let migliore = null, n = -1;
-    for(const sn of wb.SheetNames){
-      const rows = XLSX.utils.sheet_to_json(wb.Sheets[sn], {header:1, raw:true, defval:""});
-      const piene = rows.filter(r => r.some(c => String(c).trim() !== "")).length;
-      if(piene > n){ n = piene; migliore = rows; }
-    }
-    return (migliore || []).map(r => r.map(c => typeof c === "string" ? c.trim() : c));
+    return wb.SheetNames.map(sn => ({nome:sn,
+      rows:XLSX.utils.sheet_to_json(wb.Sheets[sn], {header:1, raw:true, defval:""}).map(r => r.map(c => typeof c === "string" ? c.trim() : c))}));
   }
   const testo = Core.decodifica(buf);
-  return Core.parseCSV(testo, Core.rilevaSeparatore(testo));
+  return [{nome:"", rows:Core.parseCSV(testo, Core.rilevaSeparatore(testo))}];
+}
+// quanto "sembra un elenco di movimenti" un foglio: righe con data e importo dopo l'intestazione
+function punteggioFoglio(rows){
+  const h = Core.trovaIntestazione(rows);
+  if(h < 0) return {h, n:0};
+  let n = 0;
+  for(let i = h + 1; i < Math.min(rows.length, h + 400); i++){
+    const r = rows[i];
+    if(r.some(c => Core.parseData(c) !== null) && r.some(c => typeof c === "number" || Core.parseImporto(c) !== null)) n++;
+  }
+  return {h, n};
+}
+let impFogli = [];
+function usaFoglio(i){
+  impRows = impFogli[i].rows;
+  impHdr = Core.trovaIntestazione(impRows);
 }
 $("#fFile").onchange = async e => {
   const f = e.target.files[0]; e.target.value = "";
   if(!f) return;
   msg("#mImport", "wait", "Lettura di " + esc(f.name) + "…");
   try{
-    impRows = await leggiFile(f); impNomeFile = f.name;
-    if(!impRows.length) throw new Error("il file è vuoto");
-    impHdr = Core.trovaIntestazione(impRows);
-    if(impHdr >= 0){
-      const firma = Core.firmaIntestazione(impRows[impHdr]);
+    impFogli = (await leggiFile(f)).filter(x => x.rows.some(r => r.some(c => String(c).trim() !== "")));
+    impNomeFile = f.name;
+    if(!impFogli.length) throw new Error("il file \u00e8 vuoto");
+    // una configurazione gia' salvata per uno dei fogli?
+    for(let i = 0; i < impFogli.length; i++){
+      const h = Core.trovaIntestazione(impFogli[i].rows);
+      if(h < 0) continue;
+      const firma = Core.firmaIntestazione(impFogli[i].rows[h].map(cellaTesto));
       const cfg = BANCHE.find(b => b.firma === firma);
-      if(cfg){ await eseguiImport(cfg, impHdr); return; }
+      if(cfg){ impRows = impFogli[i].rows; impHdr = h; await eseguiImport(cfg, h); return; }
     }
+    // altrimenti il foglio che sembra di piu' un elenco di movimenti
+    let best = 0, bestN = -1;
+    impFogli.forEach((fg, i) => { const p = punteggioFoglio(fg.rows); if(p.n > bestN){ bestN = p.n; best = i; } });
+    usaFoglio(best);
+    $("#mpFoglio").innerHTML = impFogli.map((fg, i) => '<option value="' + i + '"' + (i === best ? " selected" : "") + '>' + esc(fg.nome || "Foglio " + (i + 1)) + '</option>').join("");
+    $("#mpFoglioBox").hidden = impFogli.length < 2;
     apriMappatura();
     msg("#mImport", "wait", "Nuovo formato: scegli le colonne.");
   }catch(err){
@@ -1252,9 +1288,10 @@ function impostaIntestazione(idx, indovina){
   const hdr = impRows[idx] || [];
   const g = indovina ? Core.indovinaColonne(hdr.map(cellaTesto)) : null;
   const val = (sel, k) => g ? g[k] : +$(sel).value;
-  const v = {data:val("#mpData","data"), desc:val("#mpDesc","desc"), desc2:val("#mpDesc2","desc2"),
-    imp:val("#mpImp","imp"), dare:val("#mpDare","dare"), avere:val("#mpAvere","avere")};
+  const v = {data:val("#mpData","data"), desc:val("#mpDesc","desc"), desc2:val("#mpDesc2","desc2"), desc3:val("#mpDesc3","desc3"),
+    stato:val("#mpStato","stato"), imp:val("#mpImp","imp"), dare:val("#mpDare","dare"), avere:val("#mpAvere","avere")};
   opzioniColonne($("#mpData"), v.data); opzioniColonne($("#mpDesc"), v.desc); opzioniColonne($("#mpDesc2"), v.desc2, true);
+  opzioniColonne($("#mpDesc3"), v.desc3, true); opzioniColonne($("#mpStato"), v.stato, true);
   opzioniColonne($("#mpImp"), v.imp); opzioniColonne($("#mpDare"), v.dare); opzioniColonne($("#mpAvere"), v.avere);
   if(g){ setModo(g.modo); $("#mpInv").checked = false; $("#mpCarta").checked = /CARTA|CARD|CREDIT/i.test($("#mpNome").value); }
   // tabella grezza: intestazione + 5 righe
@@ -1272,16 +1309,22 @@ function setModo(m){
   anteprima();
 }
 $$("#mpModo button").forEach(b => b.onclick = () => setModo(b.dataset.m));
+$("#mpFoglio").addEventListener("change", () => {
+  usaFoglio(+$("#mpFoglio").value);
+  $("#mpHdr").value = impHdr >= 0 ? impHdr + 1 : 1;
+  impostaIntestazione(impHdr >= 0 ? impHdr : 0, true);
+});
 $("#mpHdr").addEventListener("change", () => {
   const v = Math.max(1, Math.min(impRows.length, parseInt($("#mpHdr").value, 10) || 1));
   $("#mpHdr").value = v; impostaIntestazione(v - 1, true);
 });
-["#mpData","#mpDesc","#mpDesc2","#mpImp","#mpDare","#mpAvere","#mpOrd","#mpInv"].forEach(s => $(s).addEventListener("change", e => {
+["#mpData","#mpDesc","#mpDesc2","#mpDesc3","#mpStato","#mpImp","#mpDare","#mpAvere","#mpOrd","#mpInv"].forEach(s => $(s).addEventListener("change", e => {
   if(s === "#mpData") $("#mpOrd").value = Core.rilevaOrdine(impRows.slice(impHdr + 1, impHdr + 300).map(r => r[+$("#mpData").value]));
   anteprima();
 }));
 function cfgDaForm(){
-  return {data:+$("#mpData").value, desc:+$("#mpDesc").value, desc2:+$("#mpDesc2").value, modo:mpModo,
+  return {data:+$("#mpData").value, desc:+$("#mpDesc").value, desc2:+$("#mpDesc2").value, desc3:+$("#mpDesc3").value,
+    stato:+$("#mpStato").value, foglio:(impFogli.length > 1 ? (impFogli[+$("#mpFoglio").value] || {}).nome : "") || "", modo:mpModo,
     imp:+$("#mpImp").value, dare:+$("#mpDare").value, avere:+$("#mpAvere").value, inverti:$("#mpInv").checked, carta:$("#mpCarta").checked, ordine:$("#mpOrd").value};
 }
 function cfgValida(c){
@@ -1299,7 +1342,7 @@ function anteprima(){
   $("#mpPrev").innerHTML = movimenti.length
     ? '<table><tr><th>Data</th><th>Descrizione</th><th>Importo</th></tr>' + movimenti.slice(0, 6).map(m =>
         '<tr><td>' + itDate(m.data) + '</td><td>' + esc(m.desc) + '</td><td class="' + (m.importo < 0 ? "out" : "in") + '">' + eurS(m.importo) + '</td></tr>').join("") +
-      '</table><div class="note" style="padding:0 7px 6px">' + movimenti.length + ' movimenti riconosciuti' + (scartate ? ', ' + scartate + ' righe ignorate (saldi, totali o righe senza data e importo)' : '') + '</div>'
+      '</table><div class="note" style="padding:0 7px 6px">' + movimenti.length + ' movimenti riconosciuti' + (scartate ? ', ' + scartate + ' righe ignorate (saldi, totali, operazioni annullate o righe senza data e importo)' : '') + '</div>'
     : '<div class="empty">Nessun movimento riconosciuto con queste colonne</div>';
 }
 $("#mpVai").onclick = async () => {
@@ -1326,7 +1369,7 @@ async function eseguiImport(cfg, hdr){
   msg("#mImport", "ok",
     "<b>" + esc(impNomeFile) + "</b> · configurazione «" + esc(cfg.nome) + "»<br>" +
     "Importati: <b>" + nuovi.length + "</b> · Doppioni scartati: <b>" + doppi + "</b> · Da categorizzare: <b>" + daCat + "</b>" +
-    (scartate ? '<br><span style="opacity:.8">' + scartate + " righe ignorate (saldi, totali o righe senza data e importo)</span>" : "") +
+    (scartate ? '<br><span style="opacity:.8">' + scartate + " righe ignorate (saldi, totali, operazioni annullate o righe senza data e importo)</span>" : "") +
     (daCat ? '<br><a href="#" id="impVaiCoda">Categorizza ora</a>' : ""));
   const vc = $("#impVaiCoda"); if(vc) vc.onclick = e => { e.preventDefault(); vaiTab("sCoda"); };
   if(nuovi.length){ meseSel = meseDi(nuovi.map(m => m.data).sort().pop()); }
